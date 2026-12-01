@@ -4,7 +4,8 @@ import json
 import subprocess
 import time
 import boto3
-from botocore.exceptions import ClientError
+from botocore.config import Config
+from botocore.exceptions import ClientError, NoCredentialsError
 from dotenv import load_dotenv
 from llm_providers import usage
 
@@ -47,7 +48,13 @@ def _handle_sso_expiry(exc):
 
 
 def _build_client():
-    """Create a Bedrock Runtime boto3 client from environment variables."""
+    """Create a Bedrock Runtime boto3 client from environment variables.
+
+    botocore's default read_timeout (60s) is shorter than long Claude generations
+    (thinking + ~10k output tokens), which surfaced as ReadTimeoutError. Bedrock allows
+    up to 60 min per invocation, so default to 3600s (env AWS_BEDROCK_READ_TIMEOUT).
+    botocore's own retries are disabled; call_llm retries.
+    """
     region = os.environ.get("AWS_REGION", "eu-central-1")
     session_kwargs = {"region_name": region}
 
@@ -55,7 +62,12 @@ def _build_client():
     if aws_profile:
         session_kwargs["profile_name"] = aws_profile
 
-    return boto3.Session(**session_kwargs).client("bedrock-runtime")
+    config = Config(
+        read_timeout=int(os.environ.get("AWS_BEDROCK_READ_TIMEOUT", "3600")),
+        connect_timeout=int(os.environ.get("AWS_BEDROCK_CONNECT_TIMEOUT", "60")),
+        retries={"total_max_attempts": 1},
+    )
+    return boto3.Session(**session_kwargs).client("bedrock-runtime", config=config)
 
 
 def _oai_content_to_bedrock(content):
@@ -221,6 +233,7 @@ def call_llm(messages, bedrock_model_id=None, max_tokens=60000, temperature=0, r
         invoke_kwargs["guardrailIdentifier"] = guardrail_id
         invoke_kwargs["guardrailVersion"] = os.environ.get("AWS_BEDROCK_GUARDRAIL_VERSION", "DRAFT")
 
+    sso_relogged = False
     for attempt in range(max_retries):
         try:
             t0 = time.time()
@@ -234,12 +247,20 @@ def call_llm(messages, bedrock_model_id=None, max_tokens=60000, temperature=0, r
                 return model_response["choices"][0]["message"]["content"]
             return _extract_text_from_bedrock_content(model_response)
 
+        except NoCredentialsError:
+            print("\nNo AWS credentials: set AWS_PROFILE (e.g. in .env) to an SSO profile from ~/.aws/config.")
+            raise
+
         except ClientError as e:
-            if _is_sso_expiry(e):
+            if _is_sso_expiry(e) and not sso_relogged:
                 _handle_sso_expiry(e)
-                raise
+                sso_relogged = True
+                client = _build_client()
+                continue
             if _is_access_denied(e):
                 print(f"\n{e}")
+                if "service control policy" in str(e) and not guardrail_id:
+                    print("Hint: org SCP may require a guardrail; set AWS_BEDROCK_GUARDRAIL_ID.")
                 raise
             error_code = e.response["Error"]["Code"]
             is_last = attempt == max_retries - 1
@@ -251,13 +272,15 @@ def call_llm(messages, bedrock_model_id=None, max_tokens=60000, temperature=0, r
             time.sleep(sleep_time)
 
         except Exception as e:
-            if _is_sso_expiry(e):
+            if _is_sso_expiry(e) and not sso_relogged:
                 _handle_sso_expiry(e)
-                raise
-            if _is_access_denied(e):
+                sso_relogged = True
+                client = _build_client()
+                continue
+            if _is_sso_expiry(e) or _is_access_denied(e):
                 print(f"\n{e}")
                 raise
-            print(f"\nAttempt {attempt + 1} unexpected error: {e}")
+            print(f"\nAttempt {attempt + 1} unexpected error: {e!r}")
             if attempt == max_retries - 1:
                 raise
             time.sleep(2 ** attempt)
