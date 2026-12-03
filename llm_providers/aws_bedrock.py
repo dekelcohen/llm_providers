@@ -47,7 +47,7 @@ def _handle_sso_expiry(exc):
     subprocess.run(["aws", "sso", "login", "--profile", profile], check=False)
 
 
-def _build_client():
+def _build_client(*, timeout=None):
     """Create a Bedrock Runtime boto3 client from environment variables.
 
     botocore's default read_timeout (60s) is shorter than long Claude generations
@@ -62,12 +62,37 @@ def _build_client():
     if aws_profile:
         session_kwargs["profile_name"] = aws_profile
 
+    read_timeout = int(os.environ.get("AWS_BEDROCK_READ_TIMEOUT", "3600"))
+    connect_timeout = int(os.environ.get("AWS_BEDROCK_CONNECT_TIMEOUT", "60"))
     config = Config(
-        read_timeout=int(os.environ.get("AWS_BEDROCK_READ_TIMEOUT", "3600")),
-        connect_timeout=int(os.environ.get("AWS_BEDROCK_CONNECT_TIMEOUT", "60")),
+        read_timeout=read_timeout if timeout is None else min(read_timeout, timeout),
+        connect_timeout=connect_timeout if timeout is None else min(connect_timeout, timeout),
         retries={"total_max_attempts": 1},
     )
     return boto3.Session(**session_kwargs).client("bedrock-runtime", config=config)
+
+
+def _guardrail_options():
+    guardrail_id = os.environ.get("AWS_BEDROCK_GUARDRAIL_ID")
+    if not guardrail_id:
+        return {}
+    return {
+        "guardrailIdentifier": guardrail_id,
+        "guardrailVersion": os.environ.get("AWS_BEDROCK_GUARDRAIL_VERSION", "DRAFT"),
+    }
+
+
+def invoke_anthropic_stream(model_id, body, *, timeout=None):
+    """Open a native Bedrock Claude stream, without converting messages or responses.
+
+    The caller owns the returned response's ``body`` event stream and handles
+    closing, retries and usage accounting. ``timeout`` caps SDK socket timeouts.
+    """
+    request = {**body, "anthropic_version": "bedrock-2023-05-31"}
+    return _build_client(timeout=timeout).invoke_model_with_response_stream(
+        modelId=model_id, body=json.dumps(request), contentType="application/json",
+        accept="application/json", **_guardrail_options(),
+    )
 
 
 def _oai_content_to_bedrock(content):
@@ -226,12 +251,8 @@ def call_llm(messages, bedrock_model_id=None, max_tokens=60000, temperature=0, r
         "modelId": bedrock_model_id,
         "body": json.dumps(native_request),
         "trace": "ENABLED",
+        **_guardrail_options(),
     }
-    # Optional guardrail settings from environment
-    guardrail_id = os.environ.get("AWS_BEDROCK_GUARDRAIL_ID")
-    if guardrail_id:
-        invoke_kwargs["guardrailIdentifier"] = guardrail_id
-        invoke_kwargs["guardrailVersion"] = os.environ.get("AWS_BEDROCK_GUARDRAIL_VERSION", "DRAFT")
 
     sso_relogged = False
     for attempt in range(max_retries):
@@ -259,7 +280,7 @@ def call_llm(messages, bedrock_model_id=None, max_tokens=60000, temperature=0, r
                 continue
             if _is_access_denied(e):
                 print(f"\n{e}")
-                if "service control policy" in str(e) and not guardrail_id:
+                if "service control policy" in str(e) and "guardrailIdentifier" not in invoke_kwargs:
                     print("Hint: org SCP may require a guardrail; set AWS_BEDROCK_GUARDRAIL_ID.")
                 raise
             error_code = e.response["Error"]["Code"]

@@ -27,6 +27,10 @@ Bedrock Claude Sonnet 5.5 maps `reasoning_effort` to adaptive thinking `output_c
 (`low`, `medium`, `high`, `xhigh`, `max`); temperature is omitted because it is incompatible
 with adaptive thinking. Other Bedrock models currently ignore `reasoning_effort`.
 
+For agents that need native Claude tool calls and thinking blocks, use
+`aws_bedrock.invoke_anthropic_stream(model_id, body)`. It returns the boto3 streaming
+response; the caller owns stream closing, error handling, retries, and usage tracking.
+
 ## Install
 
 Either put the repo root on `PYTHONPATH` (what the consumers' `setup_env\setup_everytime.bat` do):

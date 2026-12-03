@@ -120,6 +120,27 @@ class BedrockTest(unittest.TestCase):
     def setUp(self):
         usage.reset()
 
+    def test_native_stream_preserves_tool_history_and_guardrail(self):
+        try:
+            from llm_providers import aws_bedrock
+        except ImportError:
+            self.skipTest("boto3 not installed")
+        body = {"messages": [{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tool-1", "content": "result"},
+        ]}], "output_config": {"effort": "high"}}
+        client = mock.Mock()
+        with mock.patch.object(aws_bedrock, "_build_client", return_value=client) as build, \
+                mock.patch.dict(os.environ, {"AWS_BEDROCK_GUARDRAIL_ID": "guardrail",
+                                             "AWS_BEDROCK_GUARDRAIL_VERSION": "1"}):
+            response = aws_bedrock.invoke_anthropic_stream("profile-arn", body, timeout=30)
+        build.assert_called_once_with(timeout=30)
+        request = client.invoke_model_with_response_stream.call_args.kwargs
+        self.assertEqual(request["modelId"], "profile-arn")
+        self.assertEqual(request["guardrailIdentifier"], "guardrail")
+        self.assertEqual(request["guardrailVersion"], "1")
+        self.assertEqual(json.loads(request["body"]), {**body, "anthropic_version": "bedrock-2023-05-31"})
+        self.assertIs(response, client.invoke_model_with_response_stream.return_value)
+
     def test_content_conversion_and_usage(self):
         try:
             from llm_providers import aws_bedrock
@@ -142,6 +163,25 @@ class BedrockTest(unittest.TestCase):
         self.assertEqual(sent["system"], "s")
         t = usage.totals()["bedrock:eu.anthropic.claude-x"]
         self.assertEqual((t["input_tokens"], t["output_tokens"]), (7, 3))
+
+    def test_legacy_service_control_policy_denial_preserves_the_aws_error(self):
+        try:
+            from llm_providers import aws_bedrock
+        except ImportError:
+            self.skipTest("boto3 not installed")
+        error = aws_bedrock.ClientError(
+            {"Error": {"Code": "AccessDeniedException", "Message": "Access denied by service control policy"}},
+            "InvokeModel",
+        )
+        client = mock.Mock()
+        client.invoke_model.side_effect = error
+        with mock.patch.object(aws_bedrock, "_build_client", return_value=client), \
+                mock.patch.dict(os.environ, {"AWS_BEDROCK_GUARDRAIL_ID": ""}), \
+                mock.patch("builtins.print") as output:
+            with self.assertRaises(aws_bedrock.ClientError) as caught:
+                aws_bedrock.call_llm([{"role": "user", "content": "hi"}], "eu.anthropic.claude-x")
+        self.assertIs(caught.exception, error)
+        self.assertIn("AWS_BEDROCK_GUARDRAIL_ID", output.call_args.args[0])
 
     def test_sonnet_55_adaptive_effort_and_legacy_behavior(self):
         try:
